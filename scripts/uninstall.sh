@@ -3,6 +3,7 @@ set -euo pipefail
 
 SANDGATE_DIR="${SANDGATE_DIR:-$HOME/sandgate}"
 BIN_PATH="$HOME/.local/bin/sandgate.py"
+RUN_BIN_PATH="$HOME/.local/bin/sandgate-run"
 PURGE=0
 
 usage() {
@@ -55,7 +56,7 @@ elif [[ "$OS" == "Linux" ]]; then
   echo "==> Removed systemd user service: sandgate.service"
 fi
 
-rm -f "$BIN_PATH"
+rm -f "$BIN_PATH" "$RUN_BIN_PATH"
 echo "==> Removed $BIN_PATH"
 
 if [[ "$PURGE" -eq 1 ]]; then

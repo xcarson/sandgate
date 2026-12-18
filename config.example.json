@@ -1,0 +1,25 @@
+{
+  "default_cwd": "~",
+  "allowed_cwd_prefixes": [
+    "~",
+    "/tmp",
+    "/Volumes"
+  ],
+  "default_timeout_sec": 120,
+  "max_timeout_sec": 600,
+  "max_output_bytes": 65536,
+  "max_workers": 4,
+  "confirm_high_risk_via_dialog": true,
+  "blocked_patterns": [
+    "(^|[;&|\\s])rm\\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\\s+(/|/\\*|~/?|/Users/[^/\\s]+/?)(?=\\s|[;&|]|$)",
+    "(^|[;&|\\s])rm\\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\\s+(/|/\\*|~/?|/Users/[^/\\s]+/?)(?=\\s|[;&|]|$)",
+    "(^|[;&|\\s])(diskutil\\s+erase|mkfs(\\.\\w+)?\\b)",
+    "(^|[;&|\\s])dd\\s+if=",
+    ":\\(\\)\\s*\\{\\s*:\\|:\\s*&\\s*\\};:"
+  ],
+  "confirm_patterns": [
+    "(^|[;&|\\s])sudo\\s+",
+    "git\\s+push\\b[^;&|]*(--force|-f\\b|--force-with-lease)",
+    "(cat|head|tail|less|more|pbcopy)\\s+[^;&|]*\\.ssh/id_"
+  ]
+}

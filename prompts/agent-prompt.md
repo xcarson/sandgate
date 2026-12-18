@@ -1,39 +1,29 @@
 # AI Agent Prompt Template for `sandgate`
 
-Copy and paste the block below into your AI session (Gemini, Claude, Codex, etc.), replacing `<YOUR_HOME>` with your host home directory (e.g. `/Users/alice` or `/home/alice`).
+Copy and paste the block below into your AI session (Gemini, Claude, Codex, etc.), replacing `<SANDGATE_DIR>` with your runtime directory (default `<YOUR_HOME>/sandgate`, or `/tmp/sandgate` for zero-connect-folder mode).
+
+For Gemini Desktop or Claude/Codex Skills Manager, you can also import [`skills/sandgate/SKILL.md`](../skills/sandgate/SKILL.md) directly.
 
 ---
 
 ```markdown
-你可以通过宿主机上的文件队列服务 `sandgate` 在我的本机执行 Shell 命令（如 `ssh`、`kubectl` 等）。
+你可以通过宿主机上的文件队列服务 `sandgate` 在我的本机执行 Shell 命令（如 `ssh`、`kubectl`、`gh`、`git` 等）。
 
-### 交互协议
-1. **目录路径**：
-   - 请求队列：`<YOUR_HOME>/sandgate/queue/`
-   - 结果目录：`<YOUR_HOME>/sandgate/results/`
-   - 审计日志（只读参考）：`<YOUR_HOME>/sandgate/audit/`
+### 推荐调用方式（使用内置客户端 `run.py`）
+直接通过离线本地 Shell 运行（无需申请网络权限）：
+```bash
+python3 <SANDGATE_DIR>/run.py --cwd <project_dir> -- "<要执行的命令>"
+```
+- 支持 `--timeout <秒>`（默认 `120`，上限 `600`）和 `--json`（输出完整元数据 JSON）。
+- 若返回退出码 `125`，表示 `sandgate` 守护进程未运行或心跳超时；返回 `126` 表示被安全规则拦截或在确认弹窗中被拒绝。
 
-2. **提交命令**：
-   - 为每次请求生成唯一 `<id>`（如 `20261212-160000-01`）。
-   - 先写入 `<YOUR_HOME>/sandgate/queue/<id>.json.tmp`，写完后原子重命名为 `<YOUR_HOME>/sandgate/queue/<id>.json`（若工具不支持重命名，可直接一次性写入 `<id>.json`）。
-   - 请求 JSON 格式：
-     ```json
-     {
-       "cmd": "要执行的 shell 命令",
-       "cwd": "<YOUR_HOME>",
-       "timeout": 120
-     }
-     ```
-     - `cmd`：必填，在宿主机 login shell 下执行。
-     - `cwd`：可选，默认 `<YOUR_HOME>`。
-     - `timeout`：可选，默认 `120` 秒，上限 `600` 秒。
+### 底层文件队列协议（无 `run.py` 时的兼容写法）
+1. 请求队列：`<SANDGATE_DIR>/queue/<id>.json`（先写 `.tmp` 再原子重命名），内容：`{"cmd": "...", "cwd": "...", "timeout": 120}`。
+2. 结果目录：`<SANDGATE_DIR>/results/<id>.json`（字段含 `status`、`exit_code`、`stdout`、`stderr`、`truncated`、`stdout_bytes`、`stderr_bytes`、`duration_ms`）。
+3. 审计日志（只读参考）：`<SANDGATE_DIR>/audit/YYYY-MM-DD.jsonl`。
+4. 超过 `max_output_bytes`（默认 64 KB）的输出会保留头尾并在中间标注截断；大输出建议过滤或分页。
 
-3. **读取结果**：
-   - 轮询等待 `<YOUR_HOME>/sandgate/results/<id>.json` 生成（守护进程每 0.2 秒轮询一次，执行完会自动删除队列文件）。
-   - 返回字段：`status`（`ok` / `error` / `timeout` / `blocked`）、`exit_code`、`stdout`、`stderr`、`truncated`、`stdout_bytes`、`stderr_bytes`、`duration_ms`。
-   - `stdout` 与 `stderr` 单项超过 64 KB 会截断（`truncated: true`）；如需大输出请过滤、分页或重定向后分段读取。
-
-4. **安全与约束**：
-   - 所有命令均会写入审计日志；`rm -rf /`、`rm -fr /`、`mkfs`、`dd if=` 会被拦截并返回 `blocked`。
-   - 只读排查可直接执行；涉及修改状态或破坏性操作前，请先向我确认。
+### 安全与约束
+- 所有命令均会写入审计日志；高危破坏命令会被拦截（`blocked`），`confirm_patterns` 命中的命令（如 `sudo`、`git push --force`、读取 `~/.ssh/id_*`）会触发宿主机原生确认弹窗。
+- 安全规则与目录白名单位于 `~/.config/sandgate/config.json`，每次执行自动热加载。
 ```

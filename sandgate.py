@@ -2,27 +2,29 @@
 """sandgate: File-queue-based local command execution and audit daemon.
 
 Bridges sandboxed AI agents and the host machine through an audited,
-rate-cleanable filesystem dropbox with high-risk command blocking.
+rate-cleanable filesystem dropbox with layered safety controls.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 import gzip
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def _default_shell() -> str:
@@ -62,12 +64,24 @@ BASE_DIR = Path(os.path.expanduser(os.environ.get("SANDGATE_DIR", str(HOME_DIR /
 QUEUE_DIR = BASE_DIR / "queue"
 RESULTS_DIR = BASE_DIR / "results"
 AUDIT_DIR = BASE_DIR / "audit"
+CONFIG_PATH = Path(
+    os.path.expanduser(
+        os.environ.get("SANDGATE_CONFIG", str(HOME_DIR / ".config" / "sandgate" / "config.json"))
+    )
+)
+RUN_CLIENT_SOURCE = Path(
+    os.path.expanduser(
+        os.environ.get("SANDGATE_RUN_CLIENT", str(HOME_DIR / ".local" / "bin" / "sandgate-run"))
+    )
+)
 SHELL_BIN = _default_shell()
 
 POLL_INTERVAL_SECONDS = _env_float("SANDGATE_POLL_INTERVAL", 0.2)
+HEARTBEAT_INTERVAL_SECONDS = _env_float("SANDGATE_HEARTBEAT_INTERVAL", 5.0)
 CLEANUP_INTERVAL_SECONDS = 600.0  # 10 minutes
 DEFAULT_TIMEOUT_SECONDS = _env_float("SANDGATE_DEFAULT_TIMEOUT", 120.0)
 MAX_TIMEOUT_SECONDS = _env_float("SANDGATE_MAX_TIMEOUT", 600.0)
+MAX_WORKERS = _env_int("SANDGATE_MAX_WORKERS", 4)
 
 RESULT_MAX_BYTES = _env_int("SANDGATE_RESULT_MAX_BYTES", 64 * 1024)  # 64 KB
 PREVIEW_MAX_BYTES = _env_int("SANDGATE_PREVIEW_MAX_BYTES", 8 * 1024)  # 8 KB
@@ -76,14 +90,20 @@ RESULTS_RETENTION_SECONDS = _env_int("SANDGATE_RESULTS_RETENTION_HOURS", 24) * 3
 AUDIT_RETENTION_SECONDS = _env_int("SANDGATE_AUDIT_RETENTION_DAYS", 30) * 24 * 3600
 AUDIT_MAX_TOTAL_BYTES = _env_int("SANDGATE_AUDIT_MAX_MB", 100) * 1024 * 1024
 
-BLOCKED_PATTERNS = [
-    re.compile(r"(^|\s)rm\s+-[a-zA-Z]*r[a-zA-Z]*f\s+/\s*$", re.MULTILINE),
-    re.compile(r"(^|\s)rm\s+-[a-zA-Z]*f[a-zA-Z]*r\s+/\s*$", re.MULTILINE),
-    re.compile(r"(^|\s)mkfs\b", re.MULTILINE),
-    re.compile(r"(^|\s)dd\s+if=", re.MULTILINE),
+DEFAULT_BLOCKED_PATTERNS = [
+    r"(^|[;&|\s])rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|/\*|~/?|/Users/[^/\s]+/?)(?=\s|[;&|]|$)",
+    r"(^|[;&|\s])rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/|/\*|~/?|/Users/[^/\s]+/?)(?=\s|[;&|]|$)",
+    r"(^|[;&|\s])(diskutil\s+erase|mkfs(\.\w+)?\b)",
+    r"(^|[;&|\s])dd\s+if=",
+    r":\(\)\s*\{\s*:\|:\s*&\s*\};:",
 ]
 
+BLOCKED_PATTERNS = [re.compile(p, re.MULTILINE) for p in DEFAULT_BLOCKED_PATTERNS]
+
 _running = True
+_audit_lock = threading.Lock()
+_active_lock = threading.Lock()
+_active_jobs: Set[str] = set()
 
 
 def _handle_signal(signum: int, _frame: Any) -> None:
@@ -106,20 +126,168 @@ def _today_audit_filename() -> str:
     return f"{datetime.now().strftime('%Y-%m-%d')}.jsonl"
 
 
-def ensure_directories() -> None:
-    for directory in (QUEUE_DIR, RESULTS_DIR, AUDIT_DIR):
-        directory.mkdir(parents=True, exist_ok=True)
+def _file_sha256(path: Path) -> Optional[str]:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
-def check_blocked(cmd: str) -> Optional[str]:
+def ensure_directories() -> bool:
+    """Ensure base and runtime subdirectories exist with safe ownership and 0700 perms."""
+    try:
+        if BASE_DIR.is_symlink():
+            _log_err(f"Security error: BASE_DIR {BASE_DIR} is a symlink, refusing to use it.")
+            return False
+        if BASE_DIR.exists():
+            st = BASE_DIR.stat()
+            if st.st_uid != os.getuid():
+                _log_err(f"Security error: BASE_DIR {BASE_DIR} is not owned by uid {os.getuid()}.")
+                return False
+        else:
+            BASE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        # Restrict permissions when running under shared locations like /tmp.
+        if str(BASE_DIR).startswith("/tmp/") or str(BASE_DIR) == "/tmp":
+            os.chmod(BASE_DIR, 0o700)
+
+        for directory in (QUEUE_DIR, RESULTS_DIR, AUDIT_DIR):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+
+        # Keep a copy of the client CLI inside BASE_DIR if available.
+        if RUN_CLIENT_SOURCE.is_file():
+            dst_run = BASE_DIR / "run.py"
+            if not dst_run.is_file() or _file_sha256(dst_run) != _file_sha256(RUN_CLIENT_SOURCE):
+                tmp_run = BASE_DIR / f".run.py.{os.getpid()}.tmp"
+                shutil.copy2(RUN_CLIENT_SOURCE, tmp_run)
+                os.chmod(tmp_run, 0o755)
+                os.replace(tmp_run, dst_run)
+        return True
+    except OSError as exc:
+        _log_err(f"Failed preparing directories: {exc}")
+        return False
+
+
+def load_config() -> Dict[str, Any]:
+    """Load hot-reloaded configuration merged over defaults."""
+    cfg: Dict[str, Any] = {
+        "default_cwd": str(HOME_DIR),
+        "allowed_cwd_prefixes": [],
+        "default_timeout_sec": DEFAULT_TIMEOUT_SECONDS,
+        "max_timeout_sec": MAX_TIMEOUT_SECONDS,
+        "max_output_bytes": RESULT_MAX_BYTES,
+        "max_workers": MAX_WORKERS,
+        "confirm_high_risk_via_dialog": sys.platform == "darwin",
+        "blocked_patterns": list(DEFAULT_BLOCKED_PATTERNS),
+        "confirm_patterns": [],
+    }
+    for path in (CONFIG_PATH, BASE_DIR / "config.json"):
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg.update(loaded)
+                    break
+            except Exception as exc:
+                _log_err(f"Warning: failed to parse config {path}: {exc}")
+    return cfg
+
+
+def _match_patterns(cmd: str, patterns: List[str]) -> Optional[str]:
+    for pat in patterns:
+        if not isinstance(pat, str) or not pat:
+            continue
+        try:
+            if re.search(pat, cmd, re.MULTILINE):
+                return pat
+        except re.error as exc:
+            _log_err(f"Ignoring invalid regex pattern {pat!r}: {exc}")
+    return None
+
+
+def check_blocked(cmd: str, patterns: Optional[List[str]] = None) -> Optional[str]:
+    if patterns is not None:
+        return _match_patterns(cmd, patterns)
     for pattern in BLOCKED_PATTERNS:
         if pattern.search(cmd):
             return pattern.pattern
     return None
 
 
+def check_confirm(cmd: str, patterns: List[str]) -> Optional[str]:
+    return _match_patterns(cmd, patterns)
+
+
+def is_cwd_allowed(cwd: str, allowed_prefixes: List[str]) -> bool:
+    if not allowed_prefixes:
+        return True
+    try:
+        real_cwd = os.path.realpath(os.path.expanduser(os.path.expandvars(cwd)))
+    except OSError:
+        return False
+    for prefix in allowed_prefixes:
+        if not isinstance(prefix, str) or not prefix.strip():
+            continue
+        real_prefix = os.path.realpath(os.path.expanduser(os.path.expandvars(prefix.strip())))
+        if real_cwd == real_prefix or real_cwd.startswith(real_prefix + os.sep):
+            return True
+    return False
+
+
+def ask_macos_confirmation(cmd: str, cwd: str) -> bool:
+    """Prompt the host user with a native macOS Allow/Deny dialog using safe argv passing."""
+    if sys.platform != "darwin":
+        return False
+    preview = cmd.strip()
+    if len(preview) > 220:
+        preview = preview[:220] + "..."
+    message = (
+        "sandgate wants to run a high-risk command:\n\n"
+        f"Directory: {cwd}\n"
+        f"Command: {preview}"
+    )
+    script = (
+        "on run argv\n"
+        "  set msg to item 1 of argv\n"
+        '  display dialog msg with title "sandgate Confirmation" '
+        'buttons {"Deny", "Allow"} default button "Deny" giving up after 60\n'
+        "end run"
+    )
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/osascript", "-e", script, "--", message],
+            capture_output=True,
+            text=True,
+            timeout=65,
+        )
+        return proc.returncode == 0 and "button returned:Allow" in proc.stdout
+    except Exception as exc:
+        _log_err(f"Confirmation dialog error: {exc}")
+        return False
+
+
+def truncate_bytes(raw: bytes, max_bytes: int) -> Tuple[str, bool]:
+    """Decode raw bytes, preserving head + tail if output exceeds max_bytes."""
+    total = len(raw)
+    if total <= max_bytes:
+        return raw.decode("utf-8", errors="replace"), False
+
+    marker = f"\n\n... [output truncated: {total} bytes > {max_bytes} bytes limit] ...\n\n"
+    marker_bytes = len(marker.encode("utf-8"))
+    if max_bytes <= marker_bytes + 16:
+        return raw[:max_bytes].decode("utf-8", errors="replace"), True
+
+    budget = max_bytes - marker_bytes
+    head_len = budget // 2
+    tail_len = budget - head_len
+    head = raw[:head_len].decode("utf-8", errors="ignore")
+    tail = raw[-tail_len:].decode("utf-8", errors="ignore")
+    return head + marker + tail, True
+
+
 def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -135,24 +303,41 @@ def atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
+def write_heartbeat() -> None:
+    atomic_write_json(
+        BASE_DIR / "heartbeat.json",
+        {
+            "pid": os.getpid(),
+            "ts": time.time(),
+            "iso": _now_iso(),
+            "version": __version__,
+        },
+    )
+
+
 def append_audit_record(record: Dict[str, Any]) -> None:
     audit_file = AUDIT_DIR / _today_audit_filename()
     line = json.dumps(record, ensure_ascii=False) + "\n"
-    with open(audit_file, "a", encoding="utf-8") as f:
-        f.write(line)
-        f.flush()
+    with _audit_lock:
+        with open(audit_file, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
 
 
-def parse_timeout(raw_timeout: Any) -> float:
+def parse_timeout(
+    raw_timeout: Any,
+    default_timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_timeout: float = MAX_TIMEOUT_SECONDS,
+) -> float:
     if raw_timeout is None:
-        return DEFAULT_TIMEOUT_SECONDS
+        return default_timeout
     try:
         val = float(raw_timeout)
     except (TypeError, ValueError):
-        return DEFAULT_TIMEOUT_SECONDS
+        return default_timeout
     if val <= 0:
-        return DEFAULT_TIMEOUT_SECONDS
-    return min(val, MAX_TIMEOUT_SECONDS)
+        return default_timeout
+    return min(val, max_timeout)
 
 
 def run_command(cmd: str, cwd: str, timeout: float) -> Tuple[str, Optional[int], bytes, bytes]:
@@ -189,8 +374,9 @@ def process_request_file(queue_file: Path) -> None:
     ts_start = _now_iso()
     t0 = time.monotonic()
 
+    cfg = load_config()
     cmd = ""
-    cwd = str(HOME_DIR)
+    cwd = os.path.expanduser(str(cfg.get("default_cwd") or HOME_DIR))
     status = "error"
     exit_code: Optional[int] = None
     out_bytes = b""
@@ -215,12 +401,23 @@ def process_request_file(queue_file: Path) -> None:
                 cmd = raw_cmd
                 raw_cwd = req.get("cwd")
                 if isinstance(raw_cwd, str) and raw_cwd.strip():
-                    cwd = os.path.expanduser(raw_cwd.strip())
-                else:
-                    cwd = str(HOME_DIR)
-                timeout = parse_timeout(req.get("timeout"))
+                    cwd = os.path.expanduser(os.path.expandvars(raw_cwd.strip()))
 
-                matched_pattern = check_blocked(cmd)
+                default_to = float(cfg.get("default_timeout_sec", DEFAULT_TIMEOUT_SECONDS))
+                max_to = float(cfg.get("max_timeout_sec", MAX_TIMEOUT_SECONDS))
+                timeout = parse_timeout(req.get("timeout"), default_to, max_to)
+
+                blocked_patterns = cfg.get("blocked_patterns")
+                if not isinstance(blocked_patterns, list):
+                    blocked_patterns = list(DEFAULT_BLOCKED_PATTERNS)
+                confirm_patterns = cfg.get("confirm_patterns")
+                if not isinstance(confirm_patterns, list):
+                    confirm_patterns = []
+                allowed_prefixes = cfg.get("allowed_cwd_prefixes")
+                if not isinstance(allowed_prefixes, list):
+                    allowed_prefixes = []
+
+                matched_pattern = check_blocked(cmd, blocked_patterns)
                 if matched_pattern is not None:
                     status = "blocked"
                     exit_code = None
@@ -231,16 +428,31 @@ def process_request_file(queue_file: Path) -> None:
                     exit_code = None
                     error_detail = f"Working directory does not exist: {cwd}"
                     err_bytes = error_detail.encode("utf-8")
+                elif not is_cwd_allowed(cwd, allowed_prefixes):
+                    status = "blocked"
+                    exit_code = None
+                    error_detail = f"Working directory not in allowed_cwd_prefixes: {cwd}"
+                    err_bytes = error_detail.encode("utf-8")
                 else:
-                    try:
-                        status, exit_code, out_bytes, err_bytes = run_command(cmd, cwd, timeout)
-                        if status == "timeout":
-                            error_detail = f"Command timed out after {timeout:g}s"
-                    except Exception as exc:
-                        status = "error"
+                    confirm_hit = check_confirm(cmd, confirm_patterns)
+                    approved = True
+                    if confirm_hit is not None and cfg.get("confirm_high_risk_via_dialog", True):
+                        approved = ask_macos_confirmation(cmd, cwd)
+                    if not approved:
+                        status = "rejected"
                         exit_code = None
-                        error_detail = f"Execution error: {exc}"
+                        error_detail = f"Command rejected or timed out in confirmation dialog: {confirm_hit}"
                         err_bytes = error_detail.encode("utf-8")
+                    else:
+                        try:
+                            status, exit_code, out_bytes, err_bytes = run_command(cmd, cwd, timeout)
+                            if status == "timeout":
+                                error_detail = f"Command timed out after {timeout:g}s"
+                        except Exception as exc:
+                            status = "error"
+                            exit_code = None
+                            error_detail = f"Execution error: {exc}"
+                            err_bytes = error_detail.encode("utf-8")
         elif req is not None:
             error_detail = "Request JSON root must be an object"
             err_bytes = error_detail.encode("utf-8")
@@ -252,12 +464,13 @@ def process_request_file(queue_file: Path) -> None:
         stderr_bytes_len = len(err_bytes)
         stdout_sha256 = hashlib.sha256(out_bytes).hexdigest()
 
-        stdout_truncated = stdout_bytes_len > RESULT_MAX_BYTES
-        stderr_truncated = stderr_bytes_len > RESULT_MAX_BYTES
-        truncated = stdout_truncated or stderr_truncated
+        max_output_bytes = int(cfg.get("max_output_bytes", RESULT_MAX_BYTES))
+        if max_output_bytes <= 0:
+            max_output_bytes = RESULT_MAX_BYTES
 
-        result_stdout = out_bytes[:RESULT_MAX_BYTES].decode("utf-8", errors="replace")
-        result_stderr = err_bytes[:RESULT_MAX_BYTES].decode("utf-8", errors="replace")
+        result_stdout, stdout_truncated = truncate_bytes(out_bytes, max_output_bytes)
+        result_stderr, stderr_truncated = truncate_bytes(err_bytes, max_output_bytes)
+        truncated = stdout_truncated or stderr_truncated
 
         stdout_preview = out_bytes[:PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
         stderr_preview = err_bytes[:PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
@@ -303,6 +516,18 @@ def process_request_file(queue_file: Path) -> None:
             queue_file.unlink(missing_ok=True)
         except OSError as exc:
             _log_err(f"Failed to remove processed queue file {queue_file}: {exc}")
+
+
+def _worker_wrapper(queue_file: Path) -> None:
+    req_id = queue_file.stem
+    try:
+        if queue_file.exists():
+            process_request_file(queue_file)
+    except Exception as exc:
+        _log_err(f"Unhandled error processing {queue_file}: {exc}")
+    finally:
+        with _active_lock:
+            _active_jobs.discard(req_id)
 
 
 def run_cleanup() -> None:
@@ -415,6 +640,9 @@ def list_queue_files() -> List[Path]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    global _running
+    _running = True
+
     parser = argparse.ArgumentParser(description="sandgate file-queue command execution daemon")
     parser.add_argument("--version", action="version", version=f"sandgate {__version__}")
     parser.add_argument(
@@ -427,32 +655,57 @@ def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    ensure_directories()
+    if not ensure_directories():
+        return 1
+    write_heartbeat()
     run_cleanup()
     last_cleanup = time.monotonic()
+    last_heartbeat = time.monotonic()
 
-    while _running:
-        now_mono = time.monotonic()
-        if now_mono - last_cleanup >= CLEANUP_INTERVAL_SECONDS:
-            run_cleanup()
-            last_cleanup = now_mono
+    cfg = load_config()
+    workers = max(1, int(cfg.get("max_workers", MAX_WORKERS)))
 
-        queue_files = list_queue_files()
-        for qf in queue_files:
-            if not _running:
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        pending_futures: List[Future[None]] = []
+        while _running:
+            if not QUEUE_DIR.is_dir() or not RESULTS_DIR.is_dir():
+                if not ensure_directories():
+                    time.sleep(2.0)
+                    continue
+
+            now_mono = time.monotonic()
+            if now_mono - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+                try:
+                    write_heartbeat()
+                    last_heartbeat = now_mono
+                except OSError as exc:
+                    _log_err(f"Heartbeat write failed: {exc}")
+
+            if now_mono - last_cleanup >= CLEANUP_INTERVAL_SECONDS:
+                run_cleanup()
+                last_cleanup = now_mono
+
+            queue_files = list_queue_files()
+            for qf in queue_files:
+                if not _running:
+                    break
+                req_id = qf.stem
+                with _active_lock:
+                    if req_id in _active_jobs:
+                        continue
+                    _active_jobs.add(req_id)
+                pending_futures.append(executor.submit(_worker_wrapper, qf))
+
+            # Prune completed futures to avoid unbounded list growth.
+            pending_futures = [f for f in pending_futures if not f.done()]
+
+            if args.once:
+                for fut in pending_futures:
+                    fut.result()
                 break
-            if not qf.exists():
-                continue
-            try:
-                process_request_file(qf)
-            except Exception as exc:
-                _log_err(f"Unhandled error processing {qf}: {exc}")
 
-        if args.once:
-            break
-
-        if _running:
-            time.sleep(POLL_INTERVAL_SECONDS)
+            if _running:
+                time.sleep(POLL_INTERVAL_SECONDS)
 
     return 0
 

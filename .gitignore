@@ -5,13 +5,17 @@
 !.gitignore
 !LICENSE
 !README.md
+!config.example.json
 !sandgate.py
+!sandgate_run.py
 !launchd/
 !launchd/**
 !prompts/
 !prompts/**
 !scripts/
 !scripts/**
+!skills/
+!skills/**
 !systemd/
 !systemd/**
 !tests/

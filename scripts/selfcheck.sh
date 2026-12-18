@@ -12,12 +12,31 @@ fi
 "$PYTHON_BIN" - "$SANDGATE_DIR" <<'PY'
 import json
 import os
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 base = Path(sys.argv[1])
+
+hb = base / "heartbeat.json"
+if not hb.is_file():
+    print(f"ERROR: Heartbeat file {hb} not found.", file=sys.stderr)
+    sys.exit(1)
+
+run_py = base / "run.py"
+if run_py.is_file():
+    cli_proc = subprocess.run(
+        [sys.executable, str(run_py), "--dir", str(base), "--timeout", "15", "--", "echo sandgate-cli-ok"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if cli_proc.returncode != 0 or "sandgate-cli-ok" not in cli_proc.stdout:
+        print(f"ERROR: run.py check failed (rc={cli_proc.returncode}): {cli_proc.stderr}", file=sys.stderr)
+        sys.exit(1)
+
 req_id = f"selfcheck-{os.getpid()}"
 q_tmp = base / "queue" / f"{req_id}.json.tmp"
 q_final = base / "queue" / f"{req_id}.json"
@@ -68,5 +87,5 @@ if not found:
     print(f"ERROR: Audit record for {req_id} not found in {audit_file}.", file=sys.stderr)
     sys.exit(1)
 
-print(f"==> Self-check PASSED (verified result + audit log at {audit_file})")
+print(f"==> Self-check PASSED (verified heartbeat, CLI, result, and audit log at {audit_file})")
 PY

@@ -5,8 +5,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 SANDGATE_DIR="${SANDGATE_DIR:-$HOME/sandgate}"
+CONFIG_DIR="${SANDGATE_CONFIG_DIR:-$HOME/.config/sandgate}"
+CONFIG_PATH="$CONFIG_DIR/config.json"
 BIN_DIR="$HOME/.local/bin"
 BIN_PATH="$BIN_DIR/sandgate.py"
+RUN_BIN_PATH="$BIN_DIR/sandgate-run"
 RUN_SELFCHECK=1
 
 usage() {
@@ -14,7 +17,7 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Options:
-  --dir <path>      Base working directory (default: \$HOME/sandgate)
+  --dir <path>      Base working directory (default: \$HOME/sandgate; e.g. /tmp/sandgate)
   --no-selfcheck    Skip end-to-end self-check after starting service
   -h, --help        Show this help message
 EOF
@@ -57,13 +60,26 @@ fi
 echo "==> Installing sandgate"
 echo "    OS:           $OS"
 echo "    Python:       $PYTHON_BIN"
-echo "    Binary:       $BIN_PATH"
+echo "    Daemon:       $BIN_PATH"
+echo "    Client CLI:   $RUN_BIN_PATH"
+echo "    Config:       $CONFIG_PATH"
 echo "    Working dir:  $SANDGATE_DIR"
 
-mkdir -p "$SANDGATE_DIR/queue" "$SANDGATE_DIR/results" "$SANDGATE_DIR/audit" "$BIN_DIR"
+mkdir -p "$SANDGATE_DIR/queue" "$SANDGATE_DIR/results" "$SANDGATE_DIR/audit" "$BIN_DIR" "$CONFIG_DIR"
+chmod 700 "$SANDGATE_DIR/queue" "$SANDGATE_DIR/results" "$SANDGATE_DIR/audit"
+
 cp "$REPO_ROOT/sandgate.py" "$BIN_PATH"
-chmod +x "$BIN_PATH"
-"$PYTHON_BIN" -m py_compile "$BIN_PATH"
+cp "$REPO_ROOT/sandgate_run.py" "$RUN_BIN_PATH"
+cp "$REPO_ROOT/sandgate_run.py" "$SANDGATE_DIR/run.py"
+chmod +x "$BIN_PATH" "$RUN_BIN_PATH" "$SANDGATE_DIR/run.py"
+"$PYTHON_BIN" -m py_compile "$BIN_PATH" "$RUN_BIN_PATH"
+
+if [[ ! -f "$CONFIG_PATH" ]]; then
+  cp "$REPO_ROOT/config.example.json" "$CONFIG_PATH"
+  echo "==> Created default config: $CONFIG_PATH"
+else
+  echo "==> Preserving existing config: $CONFIG_PATH"
+fi
 
 render_template() {
   local tmpl="$1"
@@ -127,13 +143,22 @@ else
   exit 1
 fi
 
+for _ in $(seq 1 25); do
+  if [[ -f "$SANDGATE_DIR/heartbeat.json" ]]; then
+    break
+  fi
+  sleep 0.2
+done
+
 if [[ "$RUN_SELFCHECK" -eq 1 ]]; then
   SANDGATE_DIR="$SANDGATE_DIR" "$SCRIPT_DIR/selfcheck.sh"
 fi
 
 echo ""
 echo "sandgate is ready!"
+echo "  Client CLI:  $SANDGATE_DIR/run.py (also $RUN_BIN_PATH)"
+echo "  Config:      $CONFIG_PATH"
 echo "  Queue dir:   $SANDGATE_DIR/queue"
 echo "  Results dir: $SANDGATE_DIR/results"
 echo "  Audit dir:   $SANDGATE_DIR/audit"
-echo "  Prompt:      $REPO_ROOT/prompts/agent-prompt.md"
+echo "  Skill:       $REPO_ROOT/skills/sandgate/SKILL.md"
